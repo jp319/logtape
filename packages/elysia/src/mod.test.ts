@@ -956,11 +956,11 @@ test("elysiaLogger(): scope 'global' is default", async () => {
   }
 });
 
-test("elysiaLogger(): scope 'scoped' works", async () => {
+test("elysiaLogger(): scope 'plugin' works", async () => {
   const { logs, cleanup } = await setupLogtape();
   try {
     const app = new Elysia()
-      .use(elysiaLogger({ scope: "scoped" }))
+      .use(elysiaLogger({ scope: "plugin" }))
       .get("/test", () => "Hello");
 
     await app.handle(new Request("http://localhost/test"));
@@ -1081,14 +1081,14 @@ test("elysiaLogger(): local scope builds context for child plugin routes", async
     const child = new Elysia()
       .get(
         "/child",
-        () => {
-          appLogger.info("Handled child plugin route");
-          return "Hello";
-        },
         {
           beforeHandle() {
             childHookLogger.info("Handled child plugin route hook");
           },
+        },
+        () => {
+          appLogger.info("Handled child plugin route");
+          return "Hello";
         },
       );
     const plugin = elysiaLogger({
@@ -1173,14 +1173,14 @@ test("elysiaLogger(): local scope builds context for route hooks", async () => {
     })
       .get(
         "/test",
-        () => {
-          appLogger.info("Handled local route with hook");
-          return "Hello";
-        },
         {
           beforeHandle() {
             hookLogger.info("Handled local route hook");
           },
+        },
+        () => {
+          appLogger.info("Handled local route with hook");
+          return "Hello";
         },
       );
     const app = new Elysia().group("/api", (app) => app.use(plugin));
@@ -1214,7 +1214,7 @@ test("elysiaLogger(): local scope builds context for plugin hooks", async () => 
         requestId: { generate: () => `local-plugin-hook-${++requestIdCount}` },
       },
     })
-      .onBeforeHandle(() => {
+      .beforeHandle(() => {
         hookLogger.info("Handled local plugin hook");
       })
       .get("/test", () => {
@@ -1257,7 +1257,7 @@ test("elysiaLogger(): local scope builds context for plugin hooks with options",
         },
       },
     })
-      .onBeforeHandle({ as: "local" }, () => {
+      .beforeHandle("local", () => {
         hookLogger.info("Handled local plugin hook with options");
       })
       .get("/test", () => {
@@ -1307,7 +1307,7 @@ test("elysiaLogger(): local scope builds context for plugin parse hooks", async 
         requestId: { generate: () => `local-parse-hook-${++requestIdCount}` },
       },
     })
-      .onParse(({ request }) => {
+      .parse(({ request }) => {
         hookLogger.info("Parsed local plugin body");
         return request.text();
       })

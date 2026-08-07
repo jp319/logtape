@@ -1,4 +1,12 @@
-import { Elysia } from "elysia";
+import {
+  Elysia,
+  ElysiaError,
+  InternalServerError,
+  InvalidCookie,
+  NotFound,
+  ParseError,
+  ValidationError,
+} from "elysia";
 import { getLogger, type LogLevel, withContext } from "@logtape/logtape";
 
 export type { LogLevel } from "@logtape/logtape";
@@ -42,7 +50,7 @@ export interface ElysiaContext {
  * Plugin scope options for controlling hook propagation.
  * @since 2.0.0
  */
-export type PluginScope = "global" | "scoped" | "local";
+export type PluginScope = "global" | "plugin" | "local";
 
 /**
  * Predefined log format names.
@@ -247,7 +255,7 @@ export interface ElysiaLogTapeOptions {
    * The plugin scope for controlling how lifecycle hooks are propagated.
    *
    * - `"global"` - Hooks apply to all routes in the application
-   * - `"scoped"` - Hooks apply to the parent instance where the plugin is used
+   * - `"plugin"` - Hooks apply to the parent instance where the plugin is used
    * - `"local"` - Hooks only apply within the plugin itself
    *
    * @default "global"
@@ -493,7 +501,7 @@ function buildProperties(
     method: ctx.request.method,
     url: ctx.request.url,
     path: ctx.path,
-    status: ctx.set.status,
+    status: getStatus(ctx),
     responseTime,
     contentLength: getContentLength(ctx.set.headers),
     remoteAddr: getRemoteAddr(ctx.request),
@@ -618,7 +626,7 @@ function formatMorganCombined(ctx: ElysiaContext): string {
     formatAccessLogToken(getRemoteUser(ctx.request))
   } [${formatClfDate()}] "${formatAccessLogToken(ctx.request.method)} ${
     formatAccessLogToken(getRequestTarget(ctx.request))
-  } HTTP/-" ${formatAccessLogToken(ctx.set.status)} ${
+  } HTTP/-" ${formatAccessLogToken(getStatus(ctx))} ${
     formatAccessLogToken(getContentLength(ctx.set.headers))
   } ${formatAccessLogQuotedToken(getReferrer(ctx.request))} ${
     formatAccessLogQuotedToken(getUserAgent(ctx.request))
@@ -635,7 +643,7 @@ function formatMorganCommon(ctx: ElysiaContext): string {
     formatAccessLogToken(getRemoteUser(ctx.request))
   } [${formatClfDate()}] "${formatAccessLogToken(ctx.request.method)} ${
     formatAccessLogToken(getRequestTarget(ctx.request))
-  } HTTP/-" ${formatAccessLogToken(ctx.set.status)} ${
+  } HTTP/-" ${formatAccessLogToken(getStatus(ctx))} ${
     formatAccessLogToken(getContentLength(ctx.set.headers))
   }`;
 }
@@ -646,7 +654,7 @@ function formatMorganCommon(ctx: ElysiaContext): string {
  */
 function formatDev(ctx: ElysiaContext, responseTime: number): string {
   const contentLength = getContentLength(ctx.set.headers) ?? "-";
-  return `${ctx.request.method} ${ctx.path} ${ctx.set.status} ${
+  return `${ctx.request.method} ${ctx.path} ${getStatus(ctx)} ${
     responseTime.toFixed(3)
   } ms - ${contentLength}`;
 }
@@ -658,9 +666,9 @@ function formatDev(ctx: ElysiaContext, responseTime: number): string {
 function formatShort(ctx: ElysiaContext, responseTime: number): string {
   const remoteAddr = getRemoteAddr(ctx.request) ?? "-";
   const contentLength = getContentLength(ctx.set.headers) ?? "-";
-  return `${remoteAddr} ${ctx.request.method} ${ctx.request.url} ${ctx.set.status} ${contentLength} - ${
-    responseTime.toFixed(3)
-  } ms`;
+  return `${remoteAddr} ${ctx.request.method} ${ctx.request.url} ${
+    getStatus(ctx)
+  } ${contentLength} - ${responseTime.toFixed(3)} ms`;
 }
 
 /**
@@ -669,9 +677,9 @@ function formatShort(ctx: ElysiaContext, responseTime: number): string {
  */
 function formatTiny(ctx: ElysiaContext, responseTime: number): string {
   const contentLength = getContentLength(ctx.set.headers) ?? "-";
-  return `${ctx.request.method} ${ctx.path} ${ctx.set.status} ${contentLength} - ${
-    responseTime.toFixed(3)
-  } ms`;
+  return `${ctx.request.method} ${ctx.path} ${
+    getStatus(ctx)
+  } ${contentLength} - ${responseTime.toFixed(3)} ms`;
 }
 
 /**
@@ -699,6 +707,15 @@ function normalizeCategory(
 }
 
 /**
+ * Resolve the effective status code, since Elysia 2 leaves `set.status`
+ * unset until a hook/handler explicitly assigns it (previously defaulted
+ * to 200).
+ */
+function getStatus(ctx: ElysiaContext): number {
+  return typeof ctx.set.status === "number" ? ctx.set.status : 200;
+}
+
+/**
  * Mapping of Elysia error codes to HTTP status codes.
  */
 const errorCodeToStatus: Record<string, number> = {
@@ -719,10 +736,6 @@ function getErrorStatus(
   error: unknown,
   setStatus: number,
 ): number {
-  // If code is already a number, use it as status
-  if (typeof code === "number") {
-    return code;
-  }
   // Check if error has a status property (Elysia custom errors)
   if (
     error != null &&
@@ -732,10 +745,36 @@ function getErrorStatus(
   ) {
     return error.status;
   }
+
   // Fall back to error code mapping
   if (code in errorCodeToStatus) {
     return errorCodeToStatus[code];
   }
+
+  if (error instanceof NotFound) {
+    return errorCodeToStatus["NOT_FOUND"];
+  }
+
+  if (error instanceof ValidationError) {
+    return errorCodeToStatus["VALIDATION"];
+  }
+
+  if (error instanceof ParseError) {
+    return errorCodeToStatus["PARSE"];
+  }
+
+  if (error instanceof InternalServerError) {
+    return errorCodeToStatus["INTERNAL_SERVER_ERROR"];
+  }
+
+  if (error instanceof InvalidCookie) {
+    return errorCodeToStatus["INVALID_COOKIE_SIGNATURE"];
+  }
+
+  if (error instanceof ElysiaError) {
+    return errorCodeToStatus["UNKNOWN"];
+  }
+
   // Use set.status as last resort
   return setStatus;
 }
@@ -833,6 +872,37 @@ type ElysiaRoutePlugin = Record<ElysiaRouteMethod, ElysiaRouteRegistrar> & {
 interface ElysiaRouteEntry {
   handler?: unknown;
   hooks?: unknown;
+}
+
+/**
+ * Elysia 2 no longer exposes a route table of {handler, hooks} objects via
+ * `router.history` (v1 shape). Route data now lives on the private
+ * `~routes` getter as tuples:
+ *   [method, path, handler, instance, hook, appHook, inheritedChain?, macroScope?]
+ * We only need to read/replace the handler (index 2) and the local hook
+ * object (index 4) in place before a child plugin is merged in via `.use()`.
+ * This getter already returns a flattened list — a child's own nested
+ * `.use()` calls are included — so no `.default` recursion is needed.
+ */
+type ElysiaInternalRouteTuple = [
+  method: string,
+  path: string,
+  handler: unknown,
+  instance?: unknown,
+  hook?: Record<string, unknown>,
+  ...rest: unknown[],
+];
+
+interface ElysiaInternalRoutesHost {
+  readonly ["~routes"]?: readonly ElysiaInternalRouteTuple[];
+}
+
+function getElysiaRouteTuples(
+  plugin: unknown,
+): readonly ElysiaInternalRouteTuple[] {
+  if (plugin == null || typeof plugin !== "object") return [];
+  const routes = (plugin as ElysiaInternalRoutesHost)["~routes"];
+  return routes ?? [];
 }
 
 function getElysiaRouteEntries(
@@ -958,21 +1028,21 @@ function wrapLocalRouteHandlers(
 
   const wrapRouteEntries = (routePlugin: unknown): (() => void)[] => {
     const restore: (() => void)[] = [];
-    for (const route of getElysiaRouteEntries(routePlugin)) {
-      const handler = route.handler;
+    for (const tuple of getElysiaRouteTuples(routePlugin)) {
+      const handler = tuple[2];
       const wrappedHandler = wrapRequestCallback(handler);
       if (wrappedHandler !== handler) {
-        route.handler = wrappedHandler;
+        tuple[2] = wrappedHandler;
         restore.push(() => {
-          route.handler = handler;
+          tuple[2] = handler;
         });
       }
-      const hooks = route.hooks;
+      const hooks = tuple[4];
       const wrappedHooks = wrapRouteHooks(hooks);
       if (wrappedHooks !== hooks) {
-        route.hooks = wrappedHooks;
+        tuple[4] = wrappedHooks as Record<string, unknown> | undefined;
         restore.push(() => {
-          route.hooks = hooks;
+          tuple[4] = hooks;
         });
       }
     }
@@ -980,28 +1050,42 @@ function wrapLocalRouteHandlers(
   };
 
   for (const method of elysiaRouteMethods) {
-    const register = plugin[method].bind(plugin);
-    plugin[method] = ((path: string, handler: unknown, hook?: unknown) =>
-      register(
+    const original = plugin[method];
+    if (typeof original !== "function") continue; // not present in this Elysia version
+    const register = original.bind(plugin);
+    plugin[method] = ((
+      path: string,
+      handlerOrHook: unknown,
+      handler?: unknown,
+    ) => {
+      // Elysia route methods accept either:
+      //   (path, handler)              — 2-arg shorthand
+      //   (path, hookObject, handler)  — 3-arg form with local hooks
+      if (handler === undefined) {
+        return register(path, wrapRequestCallback(handlerOrHook));
+      }
+      return register(
         path,
+        wrapRouteHooks(handlerOrHook),
         wrapRequestCallback(handler),
-        wrapRouteHooks(hook),
-      )) as ElysiaRouteRegistrar;
+      );
+    }) as ElysiaRouteRegistrar;
   }
 
-  const route = plugin.route.bind(plugin);
-  plugin.route = ((
-    method: string,
-    path: string,
-    handler: unknown,
-    hook?: unknown,
-  ) =>
-    route(
-      method,
-      path,
-      wrapRequestCallback(handler),
-      wrapRouteHooks(hook),
-    )) as ElysiaRoutePlugin["route"];
+  if (typeof plugin.route === "function") {
+    const route = plugin.route.bind(plugin);
+    plugin.route =
+      ((method: string, path: string, handler: unknown, hook?: unknown) =>
+        route(
+          method,
+          path,
+          wrapRequestCallback(handler),
+          wrapRouteHooks(hook),
+        )) as ElysiaRoutePlugin["route"];
+  }
+  // else: Elysia 2 has no public custom-verb registrar (`~addRoute` is
+  // private). Routes registered through it won't get local-scope request
+  // context. Tracked as a known gap for this Elysia version.
 
   const use = plugin.use.bind(plugin);
   plugin.use = ((childPlugin: unknown, ...options: unknown[]) => {
@@ -1016,6 +1100,14 @@ function wrapLocalRouteHandlers(
 
 /**
  * Wrap local plugin lifecycle hooks registered by downstream code.
+ *
+ * Elysia 2 removed the generic `.on(type, ...)` registrar that v1's chain
+ * methods (`.beforeHandle()`, `.derive()`, etc.) used to funnel through.
+ * Each lifecycle method is now its own function, so we patch them
+ * individually. Call signatures vary — `.beforeHandle(fn)` or
+ * `.beforeHandle("local", fn)` — so every argument that's a function (or
+ * array of functions) gets wrapped; non-function args (scope keywords) pass
+ * through untouched.
  */
 function wrapLocalLifecycleHooks(
   plugin: ElysiaRoutePlugin,
@@ -1032,25 +1124,17 @@ function wrapLocalLifecycleHooks(
     applyRequestContextToSet,
   );
 
-  const isLifecycleHookType = (value: unknown): boolean =>
-    typeof value === "string" &&
-    (elysiaPluginLifecycleHookTypes as readonly string[]).includes(value);
+  const wrapLifecycleArgs = (args: readonly unknown[]): unknown[] =>
+    args.map(wrapRouteHookValue);
 
-  const wrapLifecycleHookArgs = (args: readonly unknown[]): unknown[] => {
-    const wrappedArgs = [...args];
-    if (isLifecycleHookType(args[0])) {
-      if (args.length > 1) wrappedArgs[1] = wrapRouteHookValue(args[1]);
-      if (args.length > 2) wrappedArgs[2] = wrapRouteHookValue(args[2]);
-    } else if (isLifecycleHookType(args[1]) && args.length > 2) {
-      wrappedArgs[2] = wrapRouteHookValue(args[2]);
-    }
-    return wrappedArgs;
-  };
-
-  const on = plugin.on.bind(plugin);
-  plugin.on =
-    ((...args: unknown[]) =>
-      on(...wrapLifecycleHookArgs(args))) as ElysiaOnRegistrar;
+  for (const hookType of elysiaPluginLifecycleHookTypes) {
+    const original = (plugin as unknown as Record<string, unknown>)[hookType];
+    if (typeof original !== "function") continue;
+    const bound = (original as (...args: unknown[]) => unknown).bind(plugin);
+    (plugin as unknown as Record<string, unknown>)[hookType] = (
+      ...args: unknown[]
+    ) => bound(...wrapLifecycleArgs(args));
+  }
 }
 
 /**
@@ -1085,7 +1169,7 @@ function wrapLocalLifecycleHooks(
  *   level: "debug",
  *   format: "dev",
  *   skip: (ctx) => ctx.path === "/health",
- *   scope: "scoped",
+ *   scope: "plugin",
  * }));
  * ```
  *
@@ -1198,7 +1282,7 @@ export function elysiaLogger(options: ElysiaLogTapeOptions = {}): Elysia<any> {
 
   plugin = plugin
     .state("startTime", 0)
-    .onRequest(({ request, set, store }) => {
+    .request(({ request, set, store }) => {
       const requestContext = requestContextStates.get(request);
       if (requestContext == null && shouldWrapAllRoutes) {
         (store as LoggerStore).startTime = performance.now();
@@ -1214,7 +1298,7 @@ export function elysiaLogger(options: ElysiaLogTapeOptions = {}): Elysia<any> {
     });
 
   if (scope === "local" && (contextOptions != null || logRequest)) {
-    plugin = plugin.onBeforeHandle(async (ctx) => {
+    plugin = plugin.beforeHandle(async (ctx) => {
       (ctx.store as LoggerStore).startTime = performance.now();
       const requestContext = await buildAndStoreRequestContext(ctx.request);
       (ctx.store as LoggerStore).startTime = requestContext?.startTime ??
@@ -1238,7 +1322,7 @@ export function elysiaLogger(options: ElysiaLogTapeOptions = {}): Elysia<any> {
   if (logRequest) {
     // Log immediately when request arrives
     if (scope !== "local") {
-      plugin = plugin.onRequest((ctx) => {
+      plugin = plugin.request((ctx) => {
         if (!skip(ctx as unknown as ElysiaContext)) {
           const requestContext =
             requestContextStates.get(ctx.request)?.context ??
@@ -1257,7 +1341,7 @@ export function elysiaLogger(options: ElysiaLogTapeOptions = {}): Elysia<any> {
     }
   } else {
     // Log after handler completes
-    plugin = plugin.onAfterHandle((ctx) => {
+    plugin = plugin.afterHandle((ctx) => {
       if (skip(ctx as unknown as ElysiaContext)) return;
 
       const store = ctx.store as LoggerStore;
@@ -1278,17 +1362,18 @@ export function elysiaLogger(options: ElysiaLogTapeOptions = {}): Elysia<any> {
   }
 
   // Add error logging
-  plugin = plugin.onError((ctx) => {
+  plugin = plugin.error((ctx) => {
     const store = ctx.store as LoggerStore;
     const responseTime = performance.now() - store.startTime;
     const elysiaCtx = ctx as unknown as ElysiaContext;
+    const code = getStatus(elysiaCtx);
 
     if (skip(elysiaCtx)) return;
 
     const props = buildProperties(elysiaCtx, responseTime);
     const requestContext = requestContextStates.get(ctx.request)?.context ?? {};
     // Get the correct HTTP status code from error context
-    const status = getErrorStatus(ctx.code, ctx.error, elysiaCtx.set.status);
+    const status = getErrorStatus(code, ctx.error, getStatus(elysiaCtx));
     // Extract error message safely
     const error = ctx.error as { message?: string } | undefined;
     const errorMessage = error?.message ?? "Unknown error";
@@ -1299,7 +1384,7 @@ export function elysiaLogger(options: ElysiaLogTapeOptions = {}): Elysia<any> {
         ...requestContext,
         status,
         errorMessage,
-        errorCode: ctx.code,
+        errorCode: code,
       },
     );
   });
@@ -1316,9 +1401,9 @@ export function elysiaLogger(options: ElysiaLogTapeOptions = {}): Elysia<any> {
   if (scope === "global") {
     // deno-lint-ignore no-explicit-any
     return plugin.as("global") as unknown as Elysia<any>;
-  } else if (scope === "scoped") {
+  } else if (scope === "plugin") {
     // deno-lint-ignore no-explicit-any
-    return plugin.as("scoped") as unknown as Elysia<any>;
+    return plugin.as("plugin") as unknown as Elysia<any>;
   }
 
   // deno-lint-ignore no-explicit-any
